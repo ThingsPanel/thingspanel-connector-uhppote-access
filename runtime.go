@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"sort"
 	"strconv"
@@ -17,17 +18,19 @@ import (
 )
 
 type handler struct {
-	info      sdk.ConnectorInfo
-	mu        sync.RWMutex
-	bound     map[string]map[string]any
-	tokens    map[string]string
-	clients   map[string]mqtt.Client
-	cursors   map[string]uint32
-	reconcile chan struct{}
+	info         sdk.ConnectorInfo
+	mu           sync.RWMutex
+	controlMu    sync.Mutex
+	bound        map[string]map[string]any
+	tokens       map[string]string
+	clients      map[string]mqtt.Client
+	cursors      map[string]uint32
+	seenCommands map[string]struct{}
+	reconcile    chan struct{}
 }
 
 func newHandler(info sdk.ConnectorInfo) *handler {
-	return &handler{info: info, bound: map[string]map[string]any{}, tokens: map[string]string{}, clients: map[string]mqtt.Client{}, cursors: map[string]uint32{}, reconcile: make(chan struct{}, 1)}
+	return &handler{info: info, bound: map[string]map[string]any{}, tokens: map[string]string{}, clients: map[string]mqtt.Client{}, cursors: map[string]uint32{}, seenCommands: map[string]struct{}{}, reconcile: make(chan struct{}, 1)}
 }
 func (h *handler) FormConfig(ctx context.Context) (sdk.FormConfig, error) {
 	return sdk.FormConfig{Schema: Schema()}, nil
@@ -83,6 +86,8 @@ func (h *handler) ListDevices(ctx context.Context, req sdk.DeviceListRequest) (s
 }
 
 func (h *handler) OnDeviceAdd(_ context.Context, req sdk.DeviceAddRequest) error {
+	h.controlMu.Lock()
+	defer h.controlMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.tokens[req.DeviceID] != req.AccessToken || !sameConfig(h.bound[req.DeviceID], req.DeviceConfig) {
@@ -94,15 +99,20 @@ func (h *handler) OnDeviceAdd(_ context.Context, req sdk.DeviceAddRequest) error
 	return nil
 }
 func (h *handler) OnConfigUpdate(_ context.Context, req sdk.ConfigUpdateRequest) error {
+	h.controlMu.Lock()
+	defer h.controlMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !sameConfig(h.bound[req.DeviceID], req.DeviceConfig) {
+		h.dropClient(req.DeviceID)
 		delete(h.cursors, req.DeviceID)
 	}
 	h.bound[req.DeviceID] = clone(req.DeviceConfig)
 	return nil
 }
 func (h *handler) OnDeviceDelete(_ context.Context, req sdk.DeviceDeleteRequest) error {
+	h.controlMu.Lock()
+	defer h.controlMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.bound, req.DeviceID)
@@ -260,7 +270,7 @@ func (h *handler) mqttClient(id, token string) mqtt.Client {
 		return c
 	}
 	h.dropClient(id)
-	o := mqtt.NewClientOptions().AddBroker(h.info.MQTTBroker).SetClientID("uhppote-access-" + id).SetUsername(token).SetConnectTimeout(5 * time.Second).SetAutoReconnect(false)
+	o := mqtt.NewClientOptions().AddBroker(h.info.MQTTBroker).SetClientID("uhppote-access-" + id).SetUsername(token).SetConnectTimeout(5 * time.Second).SetAutoReconnect(false).SetCleanSession(true)
 	if p, ok := h.bound[id]["_tp_password"].(string); ok && p != "" {
 		o.SetPassword(p)
 	}
@@ -269,8 +279,197 @@ func (h *handler) mqttClient(id, token string) mqtt.Client {
 	if !t.WaitTimeout(6*time.Second) || t.Error() != nil {
 		return nil
 	}
+	cfg := clone(h.bound[id])
+	if h.info.ServiceIdentifier == "uhppote-access" && boolConfig(cfg["allow_remote_open"]) {
+		deviceNumber := value(cfg, "device_number")
+		if deviceNumber == "" {
+			c.Disconnect(250)
+			return nil
+		}
+		topic := fmt.Sprintf("plugin/%s/devices/command/%s/+", h.info.ServiceIdentifier, deviceNumber)
+		t = c.Subscribe(topic, 1, func(client mqtt.Client, msg mqtt.Message) { h.handleMQTTCommand(id, token, topic, msg) })
+		if !t.WaitTimeout(5*time.Second) || t.Error() != nil {
+			c.Disconnect(250)
+			return nil
+		}
+	}
 	h.clients[id] = c
 	return c
+}
+
+func boolConfig(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return strings.EqualFold(strings.TrimSpace(x), "true")
+	}
+	return false
+}
+
+type wireCommand struct {
+	Method string                     `json:"method"`
+	Params map[string]json.RawMessage `json:"params"`
+}
+type commandAck struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (h *handler) handleMQTTCommand(deviceID, token, topicPrefix string, msg mqtt.Message) {
+	parts := strings.Split(msg.Topic(), "/")
+	messageID := parts[len(parts)-1]
+	if !validMessageID(messageID) {
+		return
+	}
+	ack := func(code int, message string) {
+		payload, _ := json.Marshal(commandAck{Code: code, Message: message})
+		client := h.mqttClientForAck(deviceID, token)
+		if client == nil {
+			return
+		}
+		t := client.Publish("devices/command/response/"+messageID, 1, false, payload)
+		t.WaitTimeout(5 * time.Second)
+	}
+	if msg.Retained() {
+		ack(1, "retained commands are rejected")
+		return
+	}
+	base := strings.TrimSuffix(topicPrefix, "+")
+	if !strings.HasPrefix(msg.Topic(), base) || strings.Contains(strings.TrimPrefix(msg.Topic(), base), "/") {
+		ack(1, "command topic does not match binding")
+		return
+	}
+	h.mu.Lock()
+	cfg := clone(h.bound[deviceID])
+	allowed := h.info.ServiceIdentifier == "uhppote-access" && boolConfig(cfg["allow_remote_open"]) && h.tokens[deviceID] == token && value(cfg, "device_number") != ""
+	key := deviceID + "\x00" + messageID
+	if _, exists := h.seenCommands[key]; exists {
+		h.mu.Unlock()
+		ack(1, "duplicate message_id")
+		return
+	}
+	if len(h.seenCommands) >= 4096 {
+		h.mu.Unlock()
+		ack(1, "command deduplication capacity reached")
+		return
+	}
+	h.seenCommands[key] = struct{}{}
+	h.mu.Unlock()
+	if !allowed {
+		ack(1, "remote control is not authorized for this bound device")
+		return
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(msg.Payload())))
+	decoder.DisallowUnknownFields()
+	var command wireCommand
+	if err := decoder.Decode(&command); err != nil {
+		ack(1, "invalid command payload")
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		ack(1, "multiple JSON values are rejected")
+		return
+	}
+	serial64, err := strconv.ParseUint(value(cfg, "remote_id"), 10, 32)
+	if err != nil || serial64 == 0 {
+		ack(1, "bound controller identifier is invalid")
+		return
+	}
+	serial := uint32(serial64)
+	switch command.Method {
+	case "get_status":
+		if len(command.Params) != 0 {
+			ack(1, "get_status takes no parameters")
+			return
+		}
+		readings, err := readControllerStatus(context.Background(), cfg, serial)
+		if err != nil {
+			ack(1, "status readback failed")
+			return
+		}
+		client := h.mqttClient(deviceID, token)
+		if client == nil || !h.publish(client, deviceID, readings) {
+			ack(1, "status telemetry publish was not confirmed")
+			return
+		}
+		ack(0, "controller status read and published")
+	case "open_door":
+		h.controlMu.Lock()
+		defer h.controlMu.Unlock()
+		h.mu.RLock()
+		stillAuthorized := sameConfig(h.bound[deviceID], cfg) && h.tokens[deviceID] == token && boolConfig(h.bound[deviceID]["allow_remote_open"])
+		h.mu.RUnlock()
+		if !stillAuthorized {
+			ack(1, "binding authorization changed before command execution")
+			return
+		}
+		var params struct {
+			Door int `json:"door"`
+		}
+		if len(command.Params) != 1 || command.Params["door"] == nil {
+			ack(1, "open_door requires only params.door")
+			return
+		}
+		if err := json.Unmarshal(command.Params["door"], &params.Door); err != nil || params.Door < 1 || params.Door > 4 {
+			ack(1, "door must be an integer from 1 to 4")
+			return
+		}
+		ac, err := parseConfig(cfg)
+		if err != nil {
+			ack(1, "access-point configuration is invalid")
+			return
+		}
+		u, err := controller(ac)
+		if err != nil {
+			ack(1, "controller transport is unavailable")
+			return
+		}
+		result, err := u.OpenDoor(serial, uint8(params.Door))
+		if err != nil || result == nil || !result.Succeeded {
+			ack(1, "controller did not confirm the open-door request")
+			return
+		}
+		readings, err := readControllerStatus(context.Background(), cfg, serial)
+		if err != nil {
+			ack(1, "open-door response received but independent status readback failed")
+			return
+		}
+		readings["last_command"] = "open_door"
+		readings["last_command_door"] = params.Door
+		readings["controller_command_accepted"] = true
+		client := h.mqttClient(deviceID, token)
+		if client == nil || !h.publish(client, deviceID, readings) {
+			ack(1, "open-door response received but status telemetry publish was not confirmed")
+			return
+		}
+		ack(0, "controller accepted open-door request and independent status was published; physical door movement is not confirmed")
+	default:
+		ack(1, "unsupported command method")
+	}
+}
+
+func (h *handler) mqttClientForAck(id, token string) mqtt.Client {
+	h.mu.RLock()
+	c := h.clients[id]
+	valid := h.tokens[id] == token
+	h.mu.RUnlock()
+	if valid && c != nil && c.IsConnected() {
+		return c
+	}
+	return h.mqttClient(id, token)
+}
+func validMessageID(s string) bool {
+	if len(s) < 1 || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func value(m map[string]any, k string) string {

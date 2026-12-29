@@ -27,6 +27,7 @@ func Schema() map[string]any {
 		"broadcast_address":  map[string]any{"type": "string", "title": "广播地址:端口", "default": "255.255.255.255:60000", "description": "仅用于局域网 UDP 发现"},
 		"timeout_ms":         map[string]any{"type": "integer", "title": "单次控制器请求超时（毫秒）", "default": 1200, "minimum": 100, "maximum": 10000},
 		"start_from_current": map[string]any{"type": "boolean", "title": "首次绑定从当前事件索引开始", "default": true, "description": "true 可避免首次启动回放历史记录，false 从最早可读索引尝试补采"},
+		"allow_remote_open":  map[string]any{"type": "boolean", "title": "授权远程开门", "default": false, "description": "默认关闭。仅当设备所有者已授权时启用，允许通过平台命令打开指定门"},
 	}}
 }
 
@@ -181,6 +182,34 @@ func statusMetrics(status *types.Status) map[string]any {
 		metrics[fmt.Sprintf("door_%d_button_raw", door)] = status.DoorButton[door]
 	}
 	return metrics
+}
+
+func readControllerStatus(ctx context.Context, raw map[string]any, serial uint32) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cfg, err := parseConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	u, err := controller(cfg)
+	if err != nil {
+		return nil, err
+	}
+	status, err := u.GetStatus(serial)
+	if err != nil {
+		return nil, fmt.Errorf("read controller status: %w", err)
+	}
+	out := statusMetrics(status)
+	for door := uint8(1); door <= 4; door++ {
+		control, err := u.GetDoorControlState(serial, door)
+		if err != nil {
+			return nil, fmt.Errorf("read door %d control mode: %w", door, err)
+		}
+		out[fmt.Sprintf("door_%d_control_mode", door)] = control.ControlState.String()
+		out[fmt.Sprintf("door_%d_control_delay", door)] = control.Delay
+	}
+	return out, nil
 }
 
 func readEvents(ctx context.Context, after, latest uint32, source string, fetch func(uint32) (*types.Event, error)) ([]map[string]any, uint32, error) {

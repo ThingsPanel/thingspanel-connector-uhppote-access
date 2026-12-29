@@ -35,6 +35,32 @@ func TestParseConfigAcceptsResolvableBroadcastHostname(t *testing.T) {
 	}
 }
 
+func TestRemoteControlAuthorizationDefaultsOff(t *testing.T) {
+	_, err := parseConfig(map[string]any{"source_id": "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if boolConfig(nil) || boolConfig(false) {
+		t.Fatal("remote control must remain disabled without explicit boolean authorization")
+	}
+	if !boolConfig(true) {
+		t.Fatal("explicit boolean authorization was not recognized")
+	}
+}
+
+func TestMessageIDValidation(t *testing.T) {
+	for _, id := range []string{"m-1", "E2E_99"} {
+		if !validMessageID(id) {
+			t.Fatalf("valid message id rejected: %s", id)
+		}
+	}
+	for _, id := range []string{"", "a/b", "x y", strings.Repeat("x", 129)} {
+		if validMessageID(id) {
+			t.Fatalf("invalid message id accepted: %q", id)
+		}
+	}
+}
+
 func TestReadEventsIsOrderedBoundedAndRetrySafe(t *testing.T) {
 	var fetched []uint32
 	events, next, err := readEvents(context.Background(), 4, 510, "lab-A", func(i uint32) (*types.Event, error) {

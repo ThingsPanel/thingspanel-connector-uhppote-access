@@ -2,11 +2,11 @@ apiVersion: device-connector/v1alpha1
 kind: DeviceConnectorManifest
 metadata:
   name: uhppote-access
-  displayName: "微耕 UT0311 兼容门禁（只读）"
+  displayName: "微耕门禁采集与授权开门"
   connectorKey: uhppote-access
-  version: "0.1.0"
+  version: "1.1.0"
 spec:
-  image: registry.example.com/uhppote-access-connector:0.1.0
+  image: ghcr.io/thingspanel/thingspanel-connector-uhppote-access:1.1.0
   httpPort: 9001
   healthCheckPath: /health
   mqttTopicPrefix: "plugin/uhppote-access/"
