@@ -1,0 +1,41 @@
+name: Campus exact-source release
+on:
+  workflow_dispatch:
+  push:
+    branches: [campus1229-release]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9408ed6088036c98ffc7161184d9f937abac3113
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        id: image
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          sbom: false
+          tags: ghcr.io/thingspanel/thingspanel-connector-uhppote-access:1.0.0
+      - name: Save exact release receipt
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          printf 'source=%s\nimage=%s@%s\n' '9408ed6088036c98ffc7161184d9f937abac3113' 'ghcr.io/thingspanel/thingspanel-connector-uhppote-access' "$DIGEST" > release.txt
+          cat release.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-release-receipt
+          path: release.txt
