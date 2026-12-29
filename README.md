@@ -69,7 +69,7 @@ plugin/uhppote-access/devices/command/<device_number>/+
 {"method":"get_status","params":{}}
 ```
 
-回应发布到 `devices/command/response/<message_id>`。`code: 0` 表示控制器确认了开门请求且独立状态读取成功，或状态查询和遥测发布成功。开门确认不表示门磁已变化，也不证明门已物理打开。`code: 1` 表示命令被拒绝、控制器未确认或回读未完成。
+回应发布到 `devices/command/response/<message_id>`。回执同时包含整数 `result` 和 `code`，两者始终相同，成功为 `0`，失败为 `1`。`result` 对接平台下行回执处理，`code` 保留现有调用兼容。`result: 0`、`code: 0` 表示控制器确认了开门请求且独立状态读取成功，或状态查询和遥测发布成功。开门确认不表示门磁已变化，也不证明门已物理打开。`code: 1` 表示命令被拒绝、控制器未确认或回读未完成。
 
 `door_N_state_raw` 来自门状态输入，`door_N_control_mode` 来自控制器门控制模式查询。两者表达不同信息。命令消息 ID 在当前进程内保留去重记录，容量达到上限后新命令会被拒绝。进程重启后该去重记录会清空，平台应为每次命令生成唯一 ID。
 

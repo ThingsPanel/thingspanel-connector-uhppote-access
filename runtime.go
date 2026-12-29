@@ -312,6 +312,7 @@ type wireCommand struct {
 	Params map[string]json.RawMessage `json:"params"`
 }
 type commandAck struct {
+	Result  int    `json:"result"`
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
@@ -323,7 +324,7 @@ func (h *handler) handleMQTTCommand(deviceID, token, topicPrefix string, msg mqt
 		return
 	}
 	ack := func(code int, message string) {
-		payload, _ := json.Marshal(commandAck{Code: code, Message: message})
+		payload, _ := json.Marshal(commandAck{Result: code, Code: code, Message: message})
 		client := h.mqttClientForAck(deviceID, token)
 		if client == nil {
 			return
