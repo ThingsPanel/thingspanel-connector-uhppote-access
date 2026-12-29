@@ -1,0 +1,54 @@
+name: Campus 1.1.1 exact-source control release
+on:
+  push:
+    branches: [campus1229-control-111-release]
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: campus-control-uhppote-access-1.1.1
+  cancel-in-progress: false
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ThingsPanel/thingspanel-connector-uhppote-access
+          ref: d08165457547624cf8ca319fadf002c48a1bf0ad
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Preserve existing version tags
+        run: |
+          for target in ghcr.io/thingspanel/thingspanel-connector-uhppote-access:1.1.1 ghcr.io/thingspanel/thingspanel-connector-uhppote-access:1.1.1-source-d08165457547; do
+            if docker manifest inspect "$target" >/dev/null 2>&1; then
+              echo "Existing version must not be overwritten: $target" >&2
+              exit 1
+            fi
+          done
+      - uses: docker/build-push-action@v6
+        id: image
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/thingspanel/thingspanel-connector-uhppote-access:1.1.1
+            ghcr.io/thingspanel/thingspanel-connector-uhppote-access:1.1.1-source-d08165457547
+      - name: Save exact source and image receipt
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          printf 'source=%s\ncandidate_tree_sha256=%s\ngit_tree=%s\nimage=%s@%s\nversion=1.1.1\n' 'd08165457547624cf8ca319fadf002c48a1bf0ad' '9df8c9ea0703f31d42430faeb7a90fb6b499f9f55bd08771c8376969768cf9c7' '9a1c1725911b4307763d7c654bc1381eac914226' 'ghcr.io/thingspanel/thingspanel-connector-uhppote-access' "$DIGEST" > release.txt
+          cat release.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-release-receipt
+          path: release.txt
